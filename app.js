@@ -35,6 +35,15 @@ const hhmm = (ms) => new Date(ms).toLocaleTimeString('ja-JP', { hour: '2-digit',
 const fmtShort = (d) => `${d.getMonth() + 1}/${d.getDate()}`;
 const cleanErr = (e) => String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
+/* ===== 外から来る値の検証(javascript: などをフレームやスタイルに入れない) ===== */
+// アプリ内のフレームに表示してよいのは、Googleドライブ・ドキュメントのプレビューだけ
+const EMBED_RE = /^https:\/\/(drive|docs)\.google\.com\/[^\s"'<>]+\/preview$/;
+const FRAME_SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox';
+// 自分で選んだ画像は、縮小して data:image として保存している。それ以外の形は受け付けない
+const DATA_IMG_RE = /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+const COLOR_RE = /^(#[0-9a-fA-F]{3,8}|(hsl|rgb)a?\([0-9a-zA-Z .,%/-]{1,40}\))$/;
+const isStr = (v, max) => typeof v === 'string' && v.length <= max;
+
 function fmtDate(ms, allDay) {
   const d = new Date(ms);
   const date = `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`;
@@ -702,8 +711,12 @@ function answerSection(it, tab) {
   if (open) {
     box.append(
       IS_WEB
-        ? h('iframe', { src: previewUrl(m), class: 'answer-view', allow: 'fullscreen' })
-        : h('webview', { src: previewUrl(m), partition: 'persist:classroom', class: 'answer-view' }),
+        ? (EMBED_RE.test(previewUrl(m))
+          ? h('iframe', { src: previewUrl(m), class: 'answer-view', allow: 'fullscreen', sandbox: FRAME_SANDBOX })
+          : h('p', { class: 'hint' }, 'この添付はアプリ内では表示できません。「新しいタブで開く」を使ってください。'))
+        : (/^https:\/\//.test(previewUrl(m))
+          ? h('webview', { src: previewUrl(m), partition: 'persist:classroom', class: 'answer-view' })
+          : h('p', { class: 'hint' }, 'この添付はアプリ内では表示できません。')),
       h('p', { class: 'hint' }, '表示されないときは、アプリ内でGoogleにログインしていない可能性があります。「タブで大きく開く」でログインするか、「新しいタブで開く」を使ってください。'));
   }
   return box;
@@ -882,14 +895,77 @@ function downloadBackup() {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
+// バックアップの中身は外から来る値なので、型・形式・長さを確かめた分だけ取り込む
+function cleanUi(src) {
+  const out = { ...UI_DEFAULT };
+  if (!src || typeof src !== 'object') return out;
+  for (const [k, def] of Object.entries(UI_DEFAULT)) {
+    const v = src[k];
+    if (v === undefined) continue;
+    if (typeof def === 'string') {
+      if (!isStr(v, k === 'css' ? 20000 : 200)) continue;
+      if (k === 'accent' && !COLOR_RE.test(v)) continue;
+      out[k] = v;
+    } else if (typeof def === 'number') { if (Number.isFinite(v)) out[k] = v; }
+    else if (typeof def === 'boolean') { if (typeof v === 'boolean') out[k] = v; }
+    else if (k === 'groups') {
+      if (Array.isArray(v)) {
+        out.groups = v.slice(0, 50)
+          .filter((g) => g && isStr(g.id, 80) && isStr(g.name, 80) && typeof g.color === 'string' && COLOR_RE.test(g.color))
+          .map((g) => ({ id: g.id, name: g.name, color: g.color }));
+      }
+    } else if (Array.isArray(def)) {
+      if (Array.isArray(v)) out[k] = v.slice(0, 2000).filter((x) => isStr(x, 200));
+    } else if (def && typeof def === 'object') {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const o = {};
+        for (const [a, b] of Object.entries(v).slice(0, 2000)) if (isStr(a, 200) && isStr(b, 200)) o[a] = b;
+        out[k] = o;
+      }
+    }
+  }
+  return out;
+}
+function cleanLooks(src) {
+  const out = {};
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return out;
+  for (const [id, l] of Object.entries(src).slice(0, 1000)) {
+    if (!isStr(id, 100) || !l || typeof l !== 'object') continue;
+    const n = {};
+    if (typeof l.color === 'string' && COLOR_RE.test(l.color)) n.color = l.color;
+    if (typeof l.banner === 'string' && DATA_IMG_RE.test(l.banner)) n.banner = l.banner;
+    if (typeof l.icon === 'string' && DATA_IMG_RE.test(l.icon)) n.icon = l.icon;
+    if (isStr(l.text, 8) && l.text) n.text = l.text;
+    if (Object.keys(n).length) out[id] = n;
+  }
+  return out;
+}
+function cleanMemos(src) {
+  if (!Array.isArray(src)) return [];
+  return src.slice(0, 5000)
+    .filter((m) => m && isStr(m.id, 100) && isStr(m.body ?? '', 200000))
+    .map((m) => ({
+      id: m.id,
+      body: m.body || '',
+      courseId: isStr(m.courseId, 100) ? m.courseId : '',
+      ...(isStr(m.workKey, 200) ? { workKey: m.workKey } : {}),
+      updated: Number.isFinite(m.updated) ? m.updated : Date.now(),
+    }));
+}
+function cleanWstat(src) {
+  const out = {};
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return out;
+  for (const [k, v] of Object.entries(src).slice(0, 10000)) if (isStr(k, 200) && isStr(v, 50)) out[k] = v;
+  return out;
+}
 async function applyBackup(obj) {
   if (!obj || obj.app !== 'classroom-desk') throw new Error('このアプリのバックアップファイルではありません');
   const n = Array.isArray(obj.memos) ? obj.memos.length : 0;
-  if (!confirm(`バックアップ(${obj.exportedAt ? new Date(obj.exportedAt).toLocaleString('ja-JP') : '日時不明'})を読み込みます。\nメモ ${n} 件・見た目・クラスの並び・課題の進み具合・通知の設定が、今の内容に置き換わります。よろしいですか?`)) return false;
-  ui = { ...UI_DEFAULT, ...(obj.ui || {}) };
-  looks = obj.looks && typeof obj.looks === 'object' ? obj.looks : {};
-  memos = Array.isArray(obj.memos) ? obj.memos : [];
-  wstat = obj.wstat && typeof obj.wstat === 'object' ? obj.wstat : {};
+  if (!confirm(`バックアップ(${isStr(obj.exportedAt, 40) && !Number.isNaN(Date.parse(obj.exportedAt)) ? new Date(obj.exportedAt).toLocaleString('ja-JP') : '日時不明'})を読み込みます。\nメモ ${n} 件・見た目・クラスの並び・課題の進み具合・通知の設定が、今の内容に置き換わります。よろしいですか?`)) return false;
+  ui = cleanUi(obj.ui);
+  looks = cleanLooks(obj.looks);
+  memos = cleanMemos(obj.memos);
+  wstat = cleanWstat(obj.wstat);
   saveUi(); saveLooks(); saveMemos(); saveWstat();
   memoActive = null;
   applyUi();
@@ -905,6 +981,7 @@ function pickBackupFile() {
     const f = input.files[0];
     if (!f) return;
     const status = $('#backup-status');
+    if (f.size > 20 * 1024 * 1024) { alert('ファイルが大きすぎます(20MBまで)。'); return; }
     try {
       const ok = await applyBackup(JSON.parse(await f.text()));
       if (status) status.textContent = ok ? '読み込みました' : '';
@@ -1381,10 +1458,11 @@ function buildDetail(tab) {
 
 /* ===== アプリ内ブラウザタブ(Classroom本体を開く) ===== */
 function buildFrameTab(tab) {
-  const frame = h('iframe', { src: tab.url, class: 'web-frame', allow: 'fullscreen', referrerpolicy: 'no-referrer-when-downgrade' });
+  const safeUrl = EMBED_RE.test(tab.url) ? tab.url : 'about:blank'; // 想定外のURLはフレームに入れない
+  const frame = h('iframe', { src: safeUrl, class: 'web-frame', allow: 'fullscreen', sandbox: FRAME_SANDBOX, referrerpolicy: 'no-referrer-when-downgrade' });
   return h('div', { class: 'webwrap' },
     h('div', { class: 'webbar' },
-      h('button', { class: 'icon-btn', title: '再読み込み', onclick: () => { frame.src = tab.url; } }, icon('refresh', 18)),
+      h('button', { class: 'icon-btn', title: '再読み込み', onclick: () => { frame.src = safeUrl; } }, icon('refresh', 18)),
       h('span', { class: 'grow muted url' }, tab.url),
       h('button', { class: 'btn', onclick: () => api.openExternal(tab.url) }, '新しいタブで開く')),
     frame,
@@ -2289,7 +2367,7 @@ function openWeb(url, title, glyph = 'globe') {
   if (IS_WEB) {
     // ブラウザ版: Googleドライブ・ドキュメントのプレビューだけアプリ内のタブに表示し、ほかは新しいブラウザタブで開く
     const pv = previewUrl({ url });
-    if (!/\/preview$/.test(pv)) { api.openExternal(url); return; }
+    if (!EMBED_RE.test(pv)) { api.openExternal(url); return; }
     url = pv;
   }
   const tab = { id: 'web:' + Date.now() + Math.random().toString(36).slice(2, 6), kind: 'web', url, glyph, title };

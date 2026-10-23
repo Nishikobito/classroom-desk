@@ -10,14 +10,22 @@
     'classroom.announcements.readonly',
     'classroom.courseworkmaterials.readonly',
     'classroom.profile.photos',
-    'classroom.rosters', // 生徒一覧の表示・自分の登録解除(登録解除は確認ダイアログの後だけ)
+    'classroom.rosters.readonly', // 生徒一覧の表示(読み取りだけ)
   ].map((s) => 'https://www.googleapis.com/auth/' + s);
+  // 自分の登録解除に必要な書き込み権限。解除するときだけ、確認ダイアログの後で追加の許可を求める
+  const SCOPE_ROSTERS_WRITE = 'https://www.googleapis.com/auth/classroom.rosters';
   const SCOPE_CAL = 'https://www.googleapis.com/auth/calendar.events'; // Googleカレンダー連携をオンにしたときだけ追加
 
-  const LS = { clientId: 'cd-client-id', token: 'cd-token', authed: 'cd-authed', cal: 'cd-cal-scope' };
+  const LS = { clientId: 'cd-client-id', token: 'cd-token', authed: 'cd-authed', cal: 'cd-cal-scope', ros: 'cd-ros-scope' };
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* 保存できない環境 */ } };
   const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* 無視 */ } };
+  // アクセストークンは localStorage に残さない(XSS で盗まれたときの被害を減らす)。
+  // タブを閉じると消える sessionStorage だけに置く。
+  const ssGet = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
+  const ssSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch { /* 保存できない環境 */ } };
+  const ssDel = (k) => { try { sessionStorage.removeItem(k); } catch { /* 無視 */ } };
+  lsDel(LS.token); // 以前のバージョンが localStorage に残したトークンを消す
 
   /* ===== 保存(IndexedDB。使えないときは localStorage) ===== */
   function idbOpen() {
@@ -76,11 +84,12 @@
   /* ===== ログイン(Google Identity Services のトークン方式) ===== */
   let clientId = lsGet(LS.clientId) || (window.APP_CONFIG && window.APP_CONFIG.clientId) || '';
   let tok = (() => {
-    try { const t = JSON.parse(lsGet(LS.token) || 'null'); return t && t.expires_at > Date.now() ? t : null; } catch { return null; }
+    try { const t = JSON.parse(ssGet(LS.token) || 'null'); return t && t.expires_at > Date.now() ? t : null; } catch { return null; }
   })();
   let calGranted = lsGet(LS.cal) === '1';
+  let rosGranted = lsGet(LS.ros) === '1';
   let tokenClient = null;
-  const scopes = () => (calGranted ? [...SCOPE_BASE, SCOPE_CAL] : SCOPE_BASE).join(' ');
+  const scopes = () => [...SCOPE_BASE, ...(calGranted ? [SCOPE_CAL] : []), ...(rosGranted ? [SCOPE_ROSTERS_WRITE] : [])].join(' ');
   const hasCredentials = () => !!clientId;
   const isSignedIn = () => lsGet(LS.authed) === '1';
 
@@ -107,7 +116,7 @@
         tokenClient.callback = (resp) => {
           if (resp.error) return reject(new Error(resp.error_description || resp.error));
           tok = { access_token: resp.access_token, expires_at: Date.now() + Math.max(60, Number(resp.expires_in) - 60) * 1000 };
-          lsSet(LS.token, JSON.stringify(tok));
+          ssSet(LS.token, JSON.stringify(tok));
           lsSet(LS.authed, '1');
           resolve(tok.access_token);
         };
@@ -148,7 +157,7 @@
     });
     let token = await getToken();
     let res = await go(token);
-    if (res.status === 401) { tok = null; lsDel(LS.token); token = await getToken(); res = await go(token); }
+    if (res.status === 401) { tok = null; ssDel(LS.token); token = await getToken(); res = await go(token); }
     if (!res.ok) {
       let data = null;
       try { data = await res.json(); } catch { /* 本文なし */ }
@@ -430,6 +439,16 @@
     broadcast();
   }
 
+  // 登録解除の直前に、書き込み権限を追加で求める(すでに許可済みなら何もしない)
+  async function ensureUnenrollScope() {
+    if (rosGranted) return;
+    rosGranted = true; lsSet(LS.ros, '1'); tokenClient = null;
+    try { await requestToken('consent'); } catch (e) {
+      rosGranted = false; lsSet(LS.ros, '0'); tokenClient = null;
+      throw new Error('登録解除の許可が得られませんでした: ' + e.message);
+    }
+  }
+
   async function signIn() {
     if (!clientId) throw new Error('先にクライアントIDを入力してください');
     await requestToken('consent');
@@ -441,7 +460,8 @@
     const t = tok && tok.access_token;
     try { if (t && window.google && window.google.accounts && window.google.accounts.oauth2.revoke) window.google.accounts.oauth2.revoke(t, () => {}); } catch { /* 無視 */ }
     tok = null; tokenClient = null;
-    lsDel(LS.token); lsDel(LS.authed);
+    rosGranted = false; lsSet(LS.ros, '0'); // 次にログインしたときは、書き込み権限なしに戻す
+    ssDel(LS.token); lsDel(LS.token); lsDel(LS.authed);
     const settings = state.settings;
     state = DEFAULT_STATE();
     state.settings = settings;
@@ -501,7 +521,7 @@
     setSettings: async (patch) => setSettings(patch || {}),
     syncCalendar: () => runCalendar(),
     members: (id) => core().fetchMembers(String(id)),
-    unenroll: async (id) => { await core().unenroll(String(id)); runSync(); },
+    unenroll: async (id) => { await ensureUnenrollScope(); await core().unenroll(String(id)); runSync(); },
     openExternal: async (url) => { if (/^https:\/\//.test(url || '')) window.open(url, '_blank', 'noopener'); },
     onData: (cb) => listeners.data.push(cb),
     onOpenItem: (cb) => listeners.open.push(cb),

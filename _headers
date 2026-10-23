@@ -1,0 +1,20 @@
+# Cloudflare Pages / Netlify 用のレスポンスヘッダー設定(GitHub Pages では効きません)
+# index.html の meta CSP と同じ内容に、meta では設定できない frame-ancestors などを足しています。
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' https://classroom.googleapis.com https://www.googleapis.com https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/ https://drive.google.com https://docs.google.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+
+# Service Worker とバージョン確認は、常に最新を取る
+/sw.js
+  Cache-Control: no-cache
+/version.json
+  Cache-Control: no-store
+
+# Digital Asset Links(Google Play の TWA 用)
+/.well-known/assetlinks.json
+  Content-Type: application/json
+  Cache-Control: no-cache
