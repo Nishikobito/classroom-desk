@@ -1,0 +1,1 @@
+Googleのサービス「GoogleClassroom」をAPIを用いて自分用にわかりやすくまとめたもの。
